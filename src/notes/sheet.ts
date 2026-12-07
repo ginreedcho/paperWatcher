@@ -302,6 +302,7 @@ export class Sheet {
   /** Off the desk right now, no animation (erase, paper switch). */
   dispose() {
     this.endDragNow();
+    this.composer.dispose();
     this.hiding?.cancel();
     this.hiding = null;
     for (const an of this.el.getAnimations()) an.cancel();

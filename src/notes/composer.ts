@@ -1,9 +1,10 @@
 // Typing that looks like writing: a transparent textarea keeps native caret, selection and IME; a mirror
 // paints the same text in handwriting where each new character inks in, IME composition is pencilled
 // lightly until committed, and a pen sits at the caret.
-import { esc, h } from '../util/dom';
+import { h } from '../util/dom';
 import type { Hand } from '../ink/handwriting';
 import { penSvg } from '../ui/icons';
+import { activeCaret, composerMirror } from './composer-text';
 
 export class Composer {
   el: HTMLDivElement;
@@ -16,25 +17,28 @@ export class Composer {
   private composing: { start: number; end: number } | null = null;
   private busy = false;
   private raf = 0;
+  private events = new AbortController();
+  private resize: ResizeObserver;
   onSend: (text: string) => void = () => {};
   onEscape: () => void = () => {};
   onFocus: () => void = () => {};
 
   constructor(private hand: Hand, placeholder: string) {
     const font = `${hand.weight} ${hand.size}px ${hand.family}`;
-    const common = `font:${font};line-height:${hand.line}px;`;
+    // Style spans must not change kerning or ligatures relative to the native plain-text input.
+    const common = `font:${font};line-height:${hand.line}px;font-kerning:none;font-variant-ligatures:none;`;
     this.ta = h('textarea', { class: 'cmp-ta', rows: 1, spellcheck: false, style: common, 'aria-label': placeholder }) as HTMLTextAreaElement;
-    this.mirror = h('div', { class: 'cmp-mirror', style: common + `color:${hand.color}`, dataset: { ph: placeholder } });
-    this.pen = h('div', { class: 'cmp-pen', html: penSvg('ballpoint') });
+    this.mirror = h('div', { class: 'cmp-mirror', style: common + `color:${hand.color}`, dataset: { ph: placeholder }, 'aria-hidden': 'true' });
+    this.pen = h('div', { class: 'cmp-pen', html: penSvg('ballpoint'), 'aria-hidden': 'true' });
     this.sendBtn = h('button', { class: 'cmp-send', type: 'button', title: '发送 (Enter)', html: '<span>问</span><svg viewBox="0 0 24 24"><path d="M3 12h15M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' });
-    this.el = h('div', { class: 'composer empty' }, this.mirror, this.ta, this.pen, this.sendBtn);
+    // Both layers must share the same content box, excluding the send button's reserved space.
+    this.el = h('div', { class: 'composer empty' }, h('div', { class: 'cmp-input' }, this.mirror, this.ta, this.pen), this.sendBtn);
 
     this.ta.addEventListener('input', () => this.onInput());
-    this.ta.addEventListener('compositionstart', () => { this.composing = { start: this.ta.selectionStart, end: this.ta.selectionStart }; });
+    this.ta.addEventListener('compositionstart', () => { this.composing = { start: this.ta.selectionStart, end: this.ta.selectionEnd }; this.schedule(); });
     this.ta.addEventListener('compositionupdate', (e) => {
-      const caret = this.ta.selectionStart;
       const len = (e as CompositionEvent).data?.length || 0;
-      this.composing = { start: Math.max(0, caret - len), end: caret };
+      if (this.composing) this.composing.end = this.composing.start + len;
       this.schedule();
     });
     this.ta.addEventListener('compositionend', () => {
@@ -55,6 +59,14 @@ export class Composer {
     });
     this.ta.addEventListener('keyup', () => this.schedule());
     this.ta.addEventListener('click', () => this.schedule());
+    this.ta.addEventListener('select', () => this.schedule());
+    this.ta.addEventListener('selectionchange', () => this.schedule());
+    this.ta.addEventListener('scroll', () => this.schedule());
+    document.addEventListener('selectionchange', () => { if (document.activeElement === this.ta) this.schedule(); }, { signal: this.events.signal });
+    document.fonts.addEventListener('loadingdone', () => this.schedule(), { signal: this.events.signal });
+    void document.fonts.ready.then(() => this.schedule());
+    this.resize = new ResizeObserver(() => this.schedule());
+    this.resize.observe(this.mirror);
     this.ta.addEventListener('focus', () => { this.el.classList.add('focused'); this.schedule(); this.onFocus(); });
     this.ta.addEventListener('blur', () => this.el.classList.remove('focused'));
     this.sendBtn.addEventListener('click', () => this.send());
@@ -66,7 +78,7 @@ export class Composer {
 
   private send() {
     const v = this.ta.value.trim();
-    if (!v || this.busy) return;
+    if (!v || this.busy || this.composing) return;
     this.onSend(v);
   }
 
@@ -83,6 +95,7 @@ export class Composer {
     this.ta.value = '';
     this.prev = '';
     this.recent = [];
+    this.composing = null;
     this.render();
   }
 
@@ -111,7 +124,7 @@ export class Composer {
   }
 
   private schedule() {
-    if (this.raf) return;
+    if (this.raf || this.events.signal.aborted) return;
     this.raf = requestAnimationFrame(() => { this.raf = 0; this.render(); });
   }
 
@@ -119,39 +132,22 @@ export class Composer {
     const v = this.ta.value;
     const now = performance.now();
     this.recent = this.recent.filter((r) => now - r.t < 450 && r.end > r.start);
-    const marks = new Array<string | null>(v.length + 1).fill(null);
-    for (const r of this.recent) for (let i = r.start; i < r.end && i < v.length; i++) marks[i] = `-${Math.round(now - r.t)}ms`;
-    let html = '';
-    let i = 0;
-    const caret = this.ta.selectionEnd;
-    while (i < v.length) {
-      if (i === caret) html += '<span class="cmp-caret"></span>';
-      if (this.composing && i >= this.composing.start && i < this.composing.end) {
-        let j = i;
-        while (j < this.composing.end && j < v.length) j++;
-        html += `<span class="cmp-composing">${esc(v.slice(i, j))}</span>`;
-        i = j;
-        continue;
-      }
-      if (marks[i]) {
-        let j = i;
-        while (j < v.length && marks[j] === marks[i] && !(this.composing && j >= this.composing.start && j < this.composing.end)) j++;
-        // one span per character so each glyph inks in on its own
-        for (let k = i; k < j; k++) html += v[k] === '\n' ? '\n' : `<span class="ink-new" style="animation-delay:${marks[i]}">${esc(v[k])}</span>`;
-        i = j;
-        continue;
-      }
-      let j = i;
-      while (j < v.length && !marks[j] && j !== caret && !(this.composing && j >= this.composing.start && j < this.composing.end)) j++;
-      html += esc(v.slice(i, j));
-      i = j;
-    }
-    if (caret >= v.length) html += '<span class="cmp-caret"></span>';
-    this.mirror.innerHTML = html + '​';
+    const caret = activeCaret(this.ta.selectionStart, this.ta.selectionEnd, this.ta.selectionDirection);
+    this.mirror.innerHTML = composerMirror(v, caret, this.recent, this.composing, now);
     this.el.classList.toggle('empty', !v);
     const hgt = Math.max(this.hand.line, this.mirror.offsetHeight);
     this.ta.style.height = hgt + 'px';
+    // The field grows to fit all lines; native caret auto-scrolling must not shift just one layer.
+    if (this.ta.scrollTop) this.ta.scrollTop = 0;
+    if (this.ta.scrollLeft) this.ta.scrollLeft = 0;
     const c = this.mirror.querySelector('.cmp-caret') as HTMLElement | null;
     if (c) this.pen.style.transform = `translate(${c.offsetLeft}px, ${c.offsetTop + this.hand.line * 0.72}px)`;
+  }
+
+  dispose() {
+    this.events.abort();
+    this.resize.disconnect();
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
   }
 }
